@@ -32,7 +32,7 @@ try {
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-$RAA_Version = '3.1.5'
+$RAA_Version = '3.1.6'
 $RAA_Source  = 'https://api.github.com/repos/nerd-industries/Remote-Access-Audit/contents/RemoteAccessAudit.ps1'
 
 function Test-IsAdmin {
@@ -656,6 +656,22 @@ function Invoke-Quarantine {
     }
 }
 
+function Invoke-Step([scriptblock]$Do) {
+    # One step of a multi-step fix: report a failure and let the next steps run.
+    try { & $Do } catch { "FAILED: $($_.Exception.Message)" }
+}
+
+function Wait-Until([scriptblock]$Test, [int]$Seconds = 10) {
+    # Windows finishes stopping/deleting services a moment after the command returns
+    $end = (Get-Date).AddSeconds($Seconds)
+    while (-not (& $Test)) { if ((Get-Date) -ge $end) { return $false }; Start-Sleep -Milliseconds 500 }
+    return $true
+}
+
+function Test-ServiceExists([string]$Name) {
+    return [bool]@(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $Name }).Count
+}
+
 function Remove-RegValueSafe {
     param([string]$Key, [string]$Name)
     $ps = ConvertTo-PSReg $Key
@@ -686,7 +702,11 @@ function Remove-ServiceSafe {
         if ($sp -and $sp.ExecutablePath -notlike '*\svchost.exe') { & taskkill.exe /PID $sp.ProcessId /F 2>&1 | Out-Null }
     }
     & sc.exe config "$Name" start= disabled 2>&1 | Out-Null
-    if ($DisableOnly) { return "Stopped and disabled service '$Name' (backup of its settings in $BackupDir)" }
+    if ($DisableOnly) {
+        if ((Get-ItemProperty -LiteralPath "Registry::$svcKey" -ErrorAction SilentlyContinue).Start -ne 4) { throw "Service '$Name' could not be disabled." }
+        if (-not (Wait-Until { -not @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $Name -and $_.Status -ne 'Stopped' }).Count })) { return "PARTIAL: service '$Name' is disabled but still running; it stops at the next reboot" }
+        return "Stopped and disabled service '$Name' (backup of its settings in $BackupDir)"
+    }
     $out = & sc.exe delete "$Name" 2>&1
     if ($LASTEXITCODE -ne 0 -and (Test-Path -LiteralPath "Registry::$svcKey")) {
         Remove-Item -LiteralPath "Registry::$svcKey" -Recurse -Force -ErrorAction Stop
@@ -713,11 +733,12 @@ function Invoke-Uninstaller {
     }
     Write-Log "Running uninstaller: $cmd" -Quiet
     $p = Start-Process @start -PassThru -WindowStyle Normal
-    if (-not $p.WaitForExit(900000)) { return "Uninstaller still running after 15 minutes: $cmd" }
+    if (-not $p.WaitForExit(900000)) { throw "The uninstaller is still running after 15 minutes - check for a window waiting for an answer: $cmd" }
     $code = $p.ExitCode
     # Read the actual Programs and Features list, as the user would see it. Do NOT
     # test whether the registry key path exists: after a successful removal that
-    # kept saying "yes" for 45+ seconds while the program was already off the list.
+    # kept saying "yes" for the whole 45s wait although the program was already off the list
+    # (seen on a customer PC with ScreenConnect; why the key path test did so is not known).
     # Some uninstallers hand off to a child and exit early, so allow up to 45s.
     $still = $false
     if ($D.Key) {
@@ -770,9 +791,8 @@ function Act-RemoveService([string]$Name, [string]$Binary, [bool]$QuarantineBina
     if ($QuarantineBinary) { $desc += " Then quarantines its program $Binary." }
     New-FixAction -Label 'Remove service' -Description $desc -Data @{ Name = $Name; Binary = $Binary; Q = $QuarantineBinary } -Script {
         param($D)
-        $r = @(Remove-ServiceSafe -Name $D.Name)
-        if ($D.Q -and $D.Binary) { $r += Invoke-Quarantine $D.Binary }
-        $r -join ' | '
+        Invoke-Step { Remove-ServiceSafe -Name $D.Name }
+        if ($D.Q -and $D.Binary) { Invoke-Step { Invoke-Quarantine $D.Binary } }
     }
 }
 function Act-DisableService([string]$Name) {
@@ -1191,7 +1211,7 @@ function Scan-Autoruns {
                 -Detail "C:\Windows\System32\$exe is not the real accessibility program: $($why -join '; '). This gives anyone a SYSTEM command prompt at the login screen (press Shift 5x or click Ease of Access)." `
                 -Evidence ([ordered]@{ 'File' = $path; 'Original name' = $t.OriginalName; 'Company' = $t.Company; 'Signer' = $t.SignerName }) -Key "access|$exe" -Actions @(
                     New-FixAction -Label 'Repair file' -Description "Runs 'sfc /scanfile=$path' to restore the genuine Windows file." -Data @{ Path = $path } -Script {
-                        param($D) $o = & sfc.exe "/scanfile=$($D.Path)" 2>&1; ($o | Out-String) -replace '\x00', '' -replace '\s+', ' '
+                        param($D) $o = & sfc.exe "/scanfile=$($D.Path)" 2>&1; $m = ($o | Out-String) -replace '\x00', '' -replace '\s+', ' '; if ($LASTEXITCODE -ne 0) { throw $m }; $m
                     })
         }
     }
@@ -1248,6 +1268,27 @@ function Scan-StartupFolders {
     }
 }
 
+function Remove-ScreenConnect([hashtable]$D) {
+    foreach ($e in @(Get-UninstallEntries | Where-Object { $_.Name -match 'ScreenConnect|ConnectWise Control' })) {
+        if (-not (Get-SafeUninstall $e.Key $e.MsiCode $(if ($e.Quiet) { $e.Quiet } else { $e.Uninstall }))) { "FAILED: skipped the uninstaller of $($e.Name) - check its command on its own card"; continue }
+        Invoke-Step { Invoke-Uninstaller @{ Name = $e.Name; Key = $e.Key; MsiCode = $e.MsiCode; Quiet = $e.Quiet; Uninstall = $e.Uninstall } }
+    }
+    if (Test-ServiceExists $D.Service) { Invoke-Step { Remove-ServiceSafe -Name $D.Service } }
+    $lsa = 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Lsa'
+    Invoke-Step { Backup-RegKey $lsa }
+    foreach ($vn in 'Security Packages', 'Authentication Packages') {
+        Invoke-Step {
+            $cur = @((Get-ItemProperty -LiteralPath "Registry::$lsa" -ErrorAction Stop).$vn)
+            $new = @($cur | Where-Object { "$_" -notmatch 'ScreenConnect|ConnectWise' })
+            if ($new.Count -ne $cur.Count) { Set-ItemProperty -LiteralPath "Registry::$lsa" -Name $vn -Value ([string[]]$new) -Type MultiString -ErrorAction Stop; "Removed ScreenConnect from LSA $vn" }
+        }
+    }
+    $paths = @($D.Dir) + @(Get-UserProfiles | ForEach-Object { Join-Path $_.Path 'AppData\Local\ScreenConnect'; Join-Path $_.Path 'AppData\Roaming\ScreenConnect' })
+    foreach ($p in ($paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) })) { Invoke-Step { Invoke-Quarantine $p } }
+    foreach ($k in 'HKEY_LOCAL_MACHINE\SOFTWARE\ScreenConnect', 'HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\ScreenConnect') { if (Test-Path -LiteralPath "Registry::$k") { Invoke-Step { Remove-RegKeySafe $k } } }
+    'Reboot the PC to finish (unloads the ScreenConnect DLL from lsass).'
+}
+
 function Scan-RemoteToolFiles {
     # Known install folders (for every user profile), incl. portable ScreenConnect
     $folders = @()
@@ -1287,7 +1328,7 @@ function Scan-RemoteToolFiles {
             -Detail $(if ($sev -eq 'INFO') { "Expected: $(Get-TrustReason $tname)" } else { 'Program and settings folders of a remote-access tool. Uninstall the program first (Programs and Features finding) - then quarantine what is left.' }) `
             -Evidence $ev -Key "folders|$tname" -Actions @(
                 New-FixAction -Label 'Quarantine folders' -Description "Stops anything running from them, then moves these $($list.Count) folder(s) into $QuarantineDir (reversible): $($list -join '; ')" -Data @{ Paths = $list } -Script {
-                    param($D) $r = @(); foreach ($p in $D.Paths) { try { $r += Invoke-Quarantine $p } catch { $r += $_.Exception.Message } }; $r -join ' | '
+                    param($D) foreach ($p in $D.Paths) { Invoke-Step { Invoke-Quarantine $p } }
                 })
     }
 
@@ -1301,25 +1342,7 @@ function Scan-RemoteToolFiles {
             -Detail 'ScreenConnect (ConnectWise Control) is the most common tool in tech-support scams. "Full removal" stops the service, runs its uninstaller, removes its LSA package (the reason its folder is always locked), quarantines its folders and removes its registry keys. Reboot afterwards.' `
             -Evidence ([ordered]@{ 'Service' = $svc.Name; 'State' = $svc.State; 'Program' = $bin; 'Instance id' = $idMatch }) -Key "sc|$($svc.Name)" -Actions @(
                 New-FixAction -Label 'Full removal' -Description "Stops + deletes service '$($svc.Name)', runs the ScreenConnect uninstaller silently, removes ScreenConnect LSA packages, quarantines $dir and ScreenConnect AppData folders, removes HKLM\SOFTWARE\ScreenConnect. Reboot afterwards." -Data @{ Service = $svc.Name; Dir = $dir } -Script {
-                    param($D)
-                    $r = New-Object System.Collections.ArrayList
-                    foreach ($e in (Get-UninstallEntries | Where-Object { $_.Name -match 'ScreenConnect|ConnectWise Control' })) {
-                        if (-not (Get-SafeUninstall $e.Key $e.MsiCode $(if ($e.Quiet) { $e.Quiet } else { $e.Uninstall }))) { [void]$r.Add("Skipped the uninstaller of $($e.Name): check its command on its own card"); continue }
-                        try { [void]$r.Add((Invoke-Uninstaller @{ Name = $e.Name; Key = $e.Key; MsiCode = $e.MsiCode; Quiet = $e.Quiet; Uninstall = $e.Uninstall })) } catch { [void]$r.Add("Uninstaller: $($_.Exception.Message)") }
-                    }
-                    if (Get-Service -Name $D.Service -ErrorAction SilentlyContinue) { [void]$r.Add((Remove-ServiceSafe -Name $D.Service)) }
-                    $lsa = 'HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Lsa'
-                    Backup-RegKey $lsa
-                    foreach ($vn in 'Security Packages', 'Authentication Packages') {
-                        $cur = @((Get-ItemProperty -LiteralPath "Registry::$lsa" -ErrorAction SilentlyContinue).$vn)
-                        $new = @($cur | Where-Object { "$_" -notmatch 'ScreenConnect|ConnectWise' })
-                        if ($new.Count -ne $cur.Count) { Set-ItemProperty -LiteralPath "Registry::$lsa" -Name $vn -Value ([string[]]$new) -Type MultiString; [void]$r.Add("Removed ScreenConnect from LSA $vn") }
-                    }
-                    $paths = @($D.Dir) + @(Get-UserProfiles | ForEach-Object { Join-Path $_.Path 'AppData\Local\ScreenConnect'; Join-Path $_.Path 'AppData\Roaming\ScreenConnect' })
-                    foreach ($p in ($paths | Where-Object { $_ -and (Test-Path -LiteralPath $_) })) { try { [void]$r.Add((Invoke-Quarantine $p)) } catch { [void]$r.Add($_.Exception.Message) } }
-                    foreach ($k in 'HKEY_LOCAL_MACHINE\SOFTWARE\ScreenConnect', 'HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\ScreenConnect') { if (Test-Path -LiteralPath "Registry::$k") { [void]$r.Add((Remove-RegKeySafe $k)) } }
-                    [void]$r.Add('Reboot the PC to finish (unloads the ScreenConnect DLL from lsass).')
-                    $r -join ' | '
+                    param($D) Remove-ScreenConnect $D
                 })
     }
 }
@@ -1556,7 +1579,7 @@ function Scan-Accounts {
                     New-FixAction -Label 'Disable account' -Description "net user $($u.Name) /active:no" -Data @{ Name = $u.Name } -Script { param($D) $o = & net.exe user $D.Name /active:no 2>&1; if ($LASTEXITCODE -ne 0) { throw ($o | Out-String).Trim() }; "Disabled account $($D.Name)" })
         } elseif ($u.Name -eq 'Guest' -or $u.SID -like '*-501') {
             Add-Finding -Category 'Accounts' -Severity 'MEDIUM' -Title 'The Guest account is enabled' -Detail 'Anyone can log in without a password.' -Key 'guest' -Actions @(
-                New-FixAction -Label 'Disable Guest' -Description "net user $($u.Name) /active:no" -Data @{ Name = $u.Name } -Script { param($D) & net.exe user $D.Name /active:no 2>&1 | Out-Null; "Disabled $($D.Name)" })
+                New-FixAction -Label 'Disable Guest' -Description "net user $($u.Name) /active:no" -Data @{ Name = $u.Name } -Script { param($D) $o = & net.exe user $D.Name /active:no 2>&1; if ($LASTEXITCODE -ne 0) { throw ($o | Out-String).Trim() }; "Disabled $($D.Name)" })
         } elseif ($isAdmin -and $null -ne $age -and $age -le 14) {
             Add-Finding -Category 'Accounts' -Severity 'LOW' -Title "Administrator account created or password changed recently: $($u.Name) ($age days ago)" `
                 -Detail 'Scammers sometimes add an admin account or change the password. Confirm with the customer.' `
@@ -1669,13 +1692,18 @@ function Test-FindingResolved {
     param($Finding, $Live = $null)
     $kind, $rest = $Finding.Key -split '\|', 2
     if (-not $rest) { return $false }
+    # These fixes have several steps. If one failed, "the service is gone" does not
+    # prove the rest is done, so the result stands until the fix is run again.
+    if ($kind -in 'svc', 'sc' -and $Finding.Status -in 'Failed', 'Partial') { return $false }
     if ($kind -in 'tool-proc', 'proc', 'traffic', 'listen', 'conn') {
         if ($null -eq $Live) { $Live = @(Get-WmiObject Win32_Process -ErrorAction SilentlyContinue) }
         if (-not @($Live).Count) { return $false }
     }
     switch ($kind) {
         'app'       { return -not (Test-ProgramListed $rest) }
-        { $_ -in 'svc', 'sc' } { return -not @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $rest }).Count }
+        'svc'       { return -not (Test-ServiceExists $rest) }
+        'sc'        { $dir = $Finding.Actions[0].Data.Dir
+                      return (-not (Test-ServiceExists $rest) -and -not ($dir -and (Test-Path -LiteralPath $dir)) -and -not @(Get-UninstallEntries | Where-Object { $_.Name -eq $rest }).Count) }
         'folders'   { $p = @($Finding.Actions | ForEach-Object { $_.Data.Paths } | Where-Object { $_ }); return ($p.Count -gt 0 -and -not @($p | Where-Object { Test-Path -LiteralPath $_ }).Count) }
         { $_ -in 'file', 'startup' } { return -not (Test-Path -LiteralPath $rest) }
         'task'      { return -not (Test-Path -LiteralPath (Join-Path $env:windir "System32\Tasks$rest")) }
@@ -1774,11 +1802,14 @@ function Invoke-FindingAction {
     param($Finding, $Action)
     $msg = ''
     try {
-        $out = & $Action.Script $Action.Data
-        $msg = (@($out) | Where-Object { $_ } | ForEach-Object { "$_" }) -join ' | '
+        $out = @(& $Action.Script $Action.Data)
+        # A fix may have several steps, one output line each. One failed step makes the
+        # whole fix Failed; one step waiting for a reboot makes it Partial.
+        $msg = ($out | Where-Object { $_ } | ForEach-Object { "$_" }) -join ' | '
         if (-not $msg) { $msg = 'Done' }
-        if ($Finding.Key -like 'sc|*' -and -not (Test-FindingResolved $Finding)) { throw "The service is still installed after the removal: $msg" }
-        $Finding.Status = if ($msg -like 'PARTIAL*') { 'Partial' } else { 'Fixed' }
+        if ($Finding.Key -like 'sc|*' -and -not (Wait-Until { -not (Test-ServiceExists ($Finding.Key -split '\|', 2)[1]) })) { throw "The service is still installed after the removal: $msg" }
+        if ($out -like 'FAILED:*') { throw $msg }
+        $Finding.Status = if ($out -like 'PARTIAL*') { 'Partial' } else { 'Fixed' }
         Write-Log "FIX OK  [$($Finding.Title)] $($Action.Label): $msg" -Level OK -Quiet
     } catch {
         $msg = $_.Exception.Message
@@ -2078,6 +2109,7 @@ function Update-FixAllPreview {
     $sev = $FixScopes["$($d.Scope)"]
     $manual = @($script:Findings | Where-Object { $sev -contains $_.Severity -and $_.Status -ne 'Fixed' -and (-not $_.Actions.Count -or (Test-NeedsOwnClick $_)) }).Count
     $d.tbNote.Text = 'Files are quarantined and registry changes are backed up first. Your own trusted tools (INFO) are never touched. If you are connected through one of these tools, it will disconnect you.' +
+        $(if ($d.Scope -eq 'All') { ' LOW items can be normal programs the customer uses (e.g. unsigned programs in AppData) - read the list first.' } else { '' }) +
         $(if ($manual) { " $manual item(s) are not included: they have no automatic fix, or should be checked and clicked on their own card." } else { '' })
     $d.btnRun.Content = "Run $($todo.Count) fix$(if ($todo.Count -ne 1) { 'es' })"
     $d.btnRun.IsEnabled = [bool]$todo.Count
