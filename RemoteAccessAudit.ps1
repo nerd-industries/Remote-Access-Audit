@@ -32,7 +32,7 @@ try {
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-$RAA_Version = '3.1.6'
+$RAA_Version = '3.1.7'
 $RAA_Source  = 'https://api.github.com/repos/nerd-industries/Remote-Access-Audit/contents/RemoteAccessAudit.ps1'
 
 function Test-IsAdmin {
@@ -624,6 +624,7 @@ function Invoke-Quarantine {
     # Move a file or folder into the quarantine folder and neuter executables
     # (append .quarantined). Locked files are scheduled for deletion at reboot.
     param([string]$Path)
+    # MoveFileEx needs a real NULL for "delete at reboot"; PowerShell would pass $null as ""
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return "Already gone: $Path" }
     $killed = Stop-ProcessesUsing $Path
     if ($killed) { Start-Sleep -Milliseconds 800 }
@@ -644,11 +645,11 @@ function Invoke-Quarantine {
         $err = $_.Exception.Message
         $sched = 0
         if (Test-Path -LiteralPath $Path -PathType Leaf) {
-            if ([NNAudit.Native]::MoveFileEx($Path, $null, 4)) { $sched = 1 }
+            if ([NNAudit.Native]::MoveFileEx($Path, [NullString]::Value, 4)) { $sched = 1 }
         } else {
-            Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue; if (Test-Path -LiteralPath $_.FullName) { if ([NNAudit.Native]::MoveFileEx($_.FullName, $null, 4)) { $sched++ } } }
+            Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue; if (Test-Path -LiteralPath $_.FullName) { if ([NNAudit.Native]::MoveFileEx($_.FullName, [NullString]::Value, 4)) { $sched++ } } }
             Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
-            if (Test-Path -LiteralPath $Path) { [void][NNAudit.Native]::MoveFileEx($Path, $null, 4) }
+            if (Test-Path -LiteralPath $Path) { [void][NNAudit.Native]::MoveFileEx($Path, [NullString]::Value, 4) }
         }
         if (-not (Test-Path -LiteralPath $Path)) { return "Deleted $Path (could not move to quarantine: $err)" }
         if ($sched) { return "PARTIAL: $Path is locked; $sched file(s) will be deleted at the next reboot" }
