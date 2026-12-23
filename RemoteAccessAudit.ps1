@@ -32,7 +32,7 @@ try {
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-$RAA_Version = '3.0.2'
+$RAA_Version = '3.1.0'
 $RAA_Source  = 'https://api.github.com/repos/nerd-industries/Remote-Access-Audit/contents/RemoteAccessAudit.ps1'
 
 function Test-IsAdmin {
@@ -287,6 +287,32 @@ namespace NNAudit {
 } catch {}
 $CatalogCheck = [bool]('NNAudit.Native' -as [type])
 
+# Store apps start through "app execution aliases": 0-byte links in
+# AppData\Local\Microsoft\WindowsApps that carry no signature of their own.
+# Returns the real program behind such an alias ('' if it is not one).
+function Get-AppAliasTarget([string]$Path) {
+    if ($Path -notlike '*\Microsoft\WindowsApps\*') { return '' }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if ($item.Length -ne 0 -or -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return '' }
+        return ConvertFrom-AppAliasDump @(& fsutil.exe reparsepoint query $Path 2>$null)
+    } catch { return '' }
+}
+function ConvertFrom-AppAliasDump([string[]]$Lines) {
+    if (-not ($Lines -match '0x8000001b')) { return '' }   # IO_REPARSE_TAG_APPEXECLINK
+    $bytes = New-Object System.Collections.ArrayList
+    foreach ($l in $Lines) {
+        if ($l -notmatch '^[0-9a-fA-F]{4}:\s') { continue }
+        $hex = $l.Substring(5, [Math]::Min(51, $l.Length - 5))   # hex column only, not the text column
+        foreach ($m in [regex]::Matches($hex, '\b[0-9a-fA-F]{2}\b')) { [void]$bytes.Add([Convert]::ToByte($m.Value, 16)) }
+    }
+    if ($bytes.Count -lt 8) { return '' }
+    # 4-byte version, then: package family, app id, target program, type
+    $parts = [Text.Encoding]::Unicode.GetString([byte[]]$bytes.ToArray(), 4, $bytes.Count - 4) -split [string][char]0
+    if ($parts.Count -ge 3 -and $parts[2] -match '^[A-Za-z]:\\.+\.exe$') { return $parts[2] }
+    return ''
+}
+
 $TrustCache = @{}
 function Get-FileTrust {
     param([string]$Path)
@@ -299,6 +325,15 @@ function Get-FileTrust {
     $info.Path = $clean
     if (-not (Test-Path -LiteralPath $clean -PathType Leaf -ErrorAction SilentlyContinue)) { $script:TrustCache[$clean] = $info; return $info }
     $info.Exists = $true
+    $target = Get-AppAliasTarget $clean
+    if ($target -and $target -ne $clean) {
+        $t = Get-FileTrust $target
+        foreach ($n in 'Exists', 'Signed', 'SignerName', 'IsMicrosoft', 'Company', 'Product', 'OriginalName') { $info.$n = $t.$n }
+        # Only Windows itself can write to Program Files\WindowsApps, and it only installs signed packages
+        if ($t.Exists -and -not $t.Signed -and $target -like "$env:ProgramFiles\WindowsApps\*") { $info.Signed = $true; $info.SignerName = 'Microsoft Store package' }
+        $script:TrustCache[$clean] = $info
+        return $info
+    }
     try {
         $sig = Get-AuthenticodeSignature -LiteralPath $clean -ErrorAction Stop
         if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate) {
@@ -665,16 +700,14 @@ function Invoke-Uninstaller {
     $p = Start-Process -FilePath "$env:windir\System32\cmd.exe" -ArgumentList '/c', "`"$cmd`"" -PassThru -WindowStyle Normal
     if (-not $p.WaitForExit(900000)) { return "Uninstaller still running after 15 minutes: $cmd" }
     $code = $p.ExitCode
-    # Windows can take a while to drop the Programs and Features entry after the
-    # uninstaller exits (and some uninstallers hand off to a child and exit early),
-    # so keep checking for up to 45 seconds before calling it a failure.
+    # Read the actual Programs and Features list, as the user would see it. Do NOT
+    # test whether the registry key path exists: after a successful removal that
+    # kept saying "yes" for 45+ seconds while the program was already off the list.
+    # Some uninstallers hand off to a child and exit early, so allow up to 45s.
     $still = $false
     if ($D.Key) {
         $deadline = (Get-Date).AddSeconds(45)
-        do {
-            Start-Sleep -Seconds 2
-            $still = Test-Path -LiteralPath (ConvertTo-PSReg $D.Key)
-        } while ($still -and (Get-Date) -lt $deadline)
+        while (($still = Test-ProgramListed $D.Key) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 2 }
     }
     if ($code -in 0, 1605, 1614, 3010 -and -not $still) { return "Uninstalled $($D.Name) (exit code $code)" }
     if (-not $still) { return "Uninstaller finished (exit code $code); $($D.Name) no longer appears in Programs and Features" }
@@ -871,6 +904,10 @@ function Get-UninstallEntries {
             }
         }
     }
+}
+
+function Test-ProgramListed([string]$Key) {
+    return [bool]@(Get-UninstallEntries | Where-Object { $_.Key -eq $Key }).Count
 }
 
 function Scan-InstalledPrograms {
@@ -1485,7 +1522,8 @@ function Scan-Accounts {
         if ($u.Disabled -or $u.Name -like '*$') { continue }
         $isAdmin = $admins -contains $u.Name
         $age = $null
-        try { $age = [int](([ADSI]"WinNT://$env:COMPUTERNAME/$($u.Name),user").PasswordAge.Value / 86400) } catch {}
+        # PasswordAge is exactly 0 when no password was ever set - that is not "changed today"
+        try { $sec = ([ADSI]"WinNT://$env:COMPUTERNAME/$($u.Name),user").PasswordAge.Value; if ($sec -gt 0) { $age = [int][Math]::Floor($sec / 86400) } } catch {}
         if ($hidden -and ($hidden.GetValueNames() -contains $u.Name) -and $hidden.GetValue($u.Name) -eq 0) {
             Add-Finding -Category 'Accounts' -Severity $(if ($isAdmin) { 'HIGH' } else { 'MEDIUM' }) -Title "Hidden user account: $($u.Name)$(if ($isAdmin) { ' (administrator)' })" `
                 -Detail 'This account is hidden from the Windows login screen. Attackers create hidden admin accounts to get back in. (Some tools, e.g. OpenSSH 1.0, create a hidden service account - check before disabling.)' `
@@ -1599,6 +1637,83 @@ function Get-Risk {
     return 'CLEAN'
 }
 
+function Test-FindingResolved {
+    # Is the thing this finding is about gone from the PC? Several findings often
+    # cover one program, so a fix for one of them can settle the others.
+    # Returns $false when that cannot be told from here.
+    param($Finding, $Live = $null)
+    $kind, $rest = $Finding.Key -split '\|', 2
+    if (-not $rest) { return $false }
+    if ($kind -in 'tool-proc', 'proc', 'traffic', 'listen', 'conn') {
+        if ($null -eq $Live) { $Live = @(Get-WmiObject Win32_Process -ErrorAction SilentlyContinue) }
+        if (-not @($Live).Count) { return $false }
+    }
+    switch ($kind) {
+        'app'       { return -not (Test-ProgramListed $rest) }
+        { $_ -in 'svc', 'sc' } { return -not @(Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq $rest }).Count }
+        'folders'   { $p = @($Finding.Actions | ForEach-Object { $_.Data.Paths } | Where-Object { $_ }); return ($p.Count -gt 0 -and -not @($p | Where-Object { Test-Path -LiteralPath $_ }).Count) }
+        { $_ -in 'file', 'startup' } { return -not (Test-Path -LiteralPath $rest) }
+        'task'      { return -not (Test-Path -LiteralPath (Join-Path $env:windir "System32\Tasks$rest")) }
+        'run'       { $k, $n = $rest -split '\|', 2; $i = Get-Item -LiteralPath "Registry::$k" -ErrorAction SilentlyContinue; return -not ($i -and $i.GetValueNames() -contains $n) }
+        'tool-proc' { $path = ($rest -split '\|', 2)[1]; return -not @($Live | Where-Object { $_.ExecutablePath -eq $path }).Count }
+        'traffic'   { return -not @($Live | Where-Object { $_.ExecutablePath -eq $rest }).Count }
+        'proc'      { return (-not @($Live | Where-Object { $_.ExecutablePath -eq $rest }).Count -and -not (Test-Path -LiteralPath $rest)) }
+        'listen'    { $n = ($rest -split '\|', 2)[1]; return -not @($Live | Where-Object { $_.Name -eq $n -or "PID $($_.ProcessId)" -eq $n }).Count }
+        'conn'      { $id = ($rest -split '\|')[0]; return -not @($Live | Where-Object { "$($_.ProcessId)" -eq $id }).Count }
+    }
+    return $false
+}
+
+function Set-FindingResolved($Finding) {
+    $was = $Finding.Status
+    $Finding.Status = 'Fixed'
+    $Finding.Result = 'Re-check: ' + $(if ($was -eq 'Open') { 'no longer present - another fix already took care of it' } else { "confirmed gone (an earlier attempt was marked $was)" })
+    Write-Log "FIX OK  [$($Finding.Title)] $($Finding.Result)" -Level OK -Quiet
+    [void]$script:ActionLog.Add([pscustomobject]@{ Time = (Get-Date -Format 'HH:mm:ss'); Finding = $Finding.Title; Action = 'Re-check'; Status = 'Fixed'; Result = $Finding.Result })
+}
+
+function Update-ResolvedFindings {
+    # After any fix: settle every unfixed finding whose subject is now gone.
+    $live = @(Get-WmiObject Win32_Process -ErrorAction SilentlyContinue)
+    foreach ($f in @($script:Findings | Where-Object { $_.Severity -ne 'INFO' -and $_.Status -ne 'Fixed' -and $_.Actions.Count })) {
+        if (Test-FindingResolved $f $live) { Set-FindingResolved $f; $f }
+    }
+}
+
+# "Fix all" scopes: which severities each choice covers
+$FixScopes = [ordered]@{ High = @('HIGH'); Medium = @('HIGH', 'MEDIUM'); All = @('HIGH', 'MEDIUM', 'LOW') }
+
+function Get-FixAllTargets([string]$Scope) {
+    # Unfixed findings in the scope that have a fix, in the order that works best:
+    # remove whole programs first, then what starts them, then leftovers on disk.
+    # INFO (your own tools) is never included; failed items are tried again.
+    $rank = @{ 'sc' = 0; 'app' = 1; 'svc' = 2; 'task' = 3; 'run' = 3; 'startup' = 3; 'tool-proc' = 4; 'proc' = 4; 'listen' = 4; 'conn' = 4; 'traffic' = 4; 'file' = 6; 'folders' = 7 }
+    $sev = $FixScopes[$Scope]
+    return @($script:Findings | Where-Object { $sev -contains $_.Severity -and $_.Status -in 'Open', 'Failed' -and $_.Actions.Count } |
+        Sort-Object { $r = $rank[($_.Key -split '\|', 2)[0]]; if ($null -eq $r) { 5 } else { $r } }, { -$SevRank[$_.Severity] }, Id)
+}
+
+function Invoke-FixAll {
+    # Runs the first (recommended) fix of every target; skips what is already gone.
+    param([string]$Scope, [scriptblock]$OnStep, [scriptblock]$OnDone)
+    $todo = @(Get-FixAllTargets $Scope)
+    $i = 0
+    foreach ($f in $todo) {
+        $i++
+        if ($f.Status -eq 'Fixed') { continue }
+        if ($OnStep) { & $OnStep $f $i $todo.Count | Out-Null }
+        if (Test-FindingResolved $f) { Set-FindingResolved $f } else { Invoke-FindingAction $f $f.Actions[0] }
+        if ($OnDone) { & $OnDone $f | Out-Null }
+    }
+    foreach ($f in @(Update-ResolvedFindings)) { if ($OnDone) { & $OnDone $f | Out-Null } }
+    return [pscustomobject]@{
+        Total   = $todo.Count
+        Fixed   = @($todo | Where-Object { $_.Status -eq 'Fixed' }).Count
+        Partial = @($todo | Where-Object { $_.Status -eq 'Partial' }).Count
+        Failed  = @($todo | Where-Object { $_.Status -eq 'Failed' }).Count
+    }
+}
+
 function Invoke-FindingAction {
     # Runs one fix in-process (the audit is already elevated) and records the result.
     param($Finding, $Action)
@@ -1607,6 +1722,7 @@ function Invoke-FindingAction {
         $out = & $Action.Script $Action.Data
         $msg = (@($out) | Where-Object { $_ } | ForEach-Object { "$_" }) -join ' | '
         if (-not $msg) { $msg = 'Done' }
+        if ($Finding.Key -like 'sc|*' -and -not (Test-FindingResolved $Finding)) { throw "The service is still installed after the removal: $msg" }
         $Finding.Status = if ($msg -like 'PARTIAL*') { 'Partial' } else { 'Fixed' }
         Write-Log "FIX OK  [$($Finding.Title)] $($Action.Label): $msg" -Level OK -Quiet
     } catch {
@@ -1777,7 +1893,7 @@ function Update-Header {
     $script:UI.bdRisk.Background = New-Brush (@{ HIGH = '#dc2626'; MEDIUM = '#ea580c'; LOW = '#2563eb'; CLEAN = '#16a34a' }[$risk])
     $open = @($script:Findings | Where-Object { $_.Status -notin 'Fixed' })
     $script:UI.tbCounts.Text = '{0} / {1} / {2}' -f @($open | Where-Object { $_.Severity -eq 'HIGH' }).Count, @($open | Where-Object { $_.Severity -eq 'MEDIUM' }).Count, @($open | Where-Object { $_.Severity -eq 'LOW' }).Count
-    $script:UI.btnFixHigh.IsEnabled = [bool](@($open | Where-Object { $_.Severity -eq 'HIGH' -and $_.Actions.Count -and $_.Status -eq 'Open' }).Count)
+    $script:UI.btnFixAll.IsEnabled = [bool]@(Get-FixAllTargets 'All').Count
 }
 
 function Update-Card {
@@ -1800,6 +1916,7 @@ function Invoke-CardAction {
     $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
     Set-Status "Working: $($a.Label) - $($f.Title) ..."
     Invoke-FindingAction $f $a
+    foreach ($x in @(Update-ResolvedFindings)) { Update-Card $x }
     $script:Window.Cursor = $null
     Update-Card $f
     Update-Header
@@ -1897,6 +2014,76 @@ function Build-List {
     }
 }
 
+# --- "Fix all": ask which findings, show exactly what will run, then run it ---
+function Update-FixAllPreview {
+    $d = $script:FixDlg
+    $d.Scope = @('High', 'Medium', 'All' | Where-Object { $d["rb$_"].IsChecked })[0]
+    $todo = @(); if ($d.Scope) { $todo = @(Get-FixAllTargets $d.Scope) }
+    $d.tbList.Text = ($todo | ForEach-Object { "[$($_.Severity)] $($_.Actions[0].Label): $($_.Title)" }) -join "`r`n"
+    $sev = $FixScopes["$($d.Scope)"]
+    $manual = @($script:Findings | Where-Object { $sev -contains $_.Severity -and $_.Status -ne 'Fixed' -and -not $_.Actions.Count }).Count
+    $d.tbNote.Text = 'Files are quarantined and registry changes are backed up first. Your own trusted tools (INFO) are never touched. If you are connected through one of these tools, it will disconnect you.' +
+        $(if ($manual) { " $manual item(s) have no automatic fix and are left for you to check." } else { '' })
+    $d.btnRun.Content = "Run $($todo.Count) fix$(if ($todo.Count -ne 1) { 'es' })"
+    $d.btnRun.IsEnabled = [bool]$todo.Count
+}
+
+function New-FixAllDialog {
+    [xml]$x = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Fix all - which ones?" Width="640" Height="520" MinWidth="480" MinHeight="380" WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False" Background="#0f172a" FontFamily="Segoe UI">
+  <DockPanel Margin="20">
+    <TextBlock DockPanel.Dock="Top" Text="Which findings should be fixed?" FontSize="18" FontWeight="Bold" Foreground="White" Margin="0,0,0,10"/>
+    <RadioButton DockPanel.Dock="Top" x:Name="rbHigh" GroupName="s" Foreground="White" FontSize="14" Margin="0,3"/>
+    <RadioButton DockPanel.Dock="Top" x:Name="rbMedium" GroupName="s" Foreground="White" FontSize="14" Margin="0,3"/>
+    <RadioButton DockPanel.Dock="Top" x:Name="rbAll" GroupName="s" Foreground="White" FontSize="14" Margin="0,3"/>
+    <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+      <Button x:Name="btnRun" MinWidth="120" Padding="12,6" Margin="0,0,8,0" Background="#dc2626" Foreground="White" FontWeight="SemiBold"/>
+      <Button x:Name="btnCancel" Content="Cancel" MinWidth="90" Padding="12,6" IsCancel="True"/>
+    </StackPanel>
+    <TextBlock DockPanel.Dock="Bottom" x:Name="tbNote" Foreground="#94a3b8" FontSize="12" TextWrapping="Wrap" Margin="0,10,0,0"/>
+    <TextBlock DockPanel.Dock="Top" Text="This will run, in this order:" Foreground="#94a3b8" FontSize="12" Margin="0,12,0,4"/>
+    <TextBox x:Name="tbList" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" Background="#1e293b" Foreground="#e2e8f0" BorderThickness="0" Padding="8" FontSize="12"/>
+  </DockPanel>
+</Window>
+'@
+    $w = [System.Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $x))
+    $d = @{ Window = $w; Scope = $null; Result = $null }
+    foreach ($n in 'rbHigh', 'rbMedium', 'rbAll', 'btnRun', 'btnCancel', 'tbNote', 'tbList') { $d[$n] = $w.FindName($n) }
+    $script:FixDlg = $d
+    $text = @{ High = 'All High'; Medium = 'All Medium and up'; All = 'All (High, Medium and Low)' }
+    $pick = $null
+    foreach ($s in 'High', 'Medium', 'All') {
+        $n = @(Get-FixAllTargets $s).Count
+        $d["rb$s"].Content = "$($text[$s])  -  $n to fix"
+        $d["rb$s"].IsEnabled = [bool]$n
+        if ($n -and -not $pick) { $pick = $s }
+        $d["rb$s"].Add_Checked({ Update-FixAllPreview })
+    }
+    $d.btnRun.Add_Click({ $script:FixDlg.Result = $script:FixDlg.Scope; $script:FixDlg.Window.Close() })
+    if ($pick) { $d["rb$pick"].IsChecked = $true } else { Update-FixAllPreview }
+    return $w
+}
+
+function Show-FixAllDialog {
+    # Returns 'High', 'Medium' or 'All' - or nothing when cancelled/closed.
+    $w = New-FixAllDialog
+    $w.Owner = $script:Window
+    [void]$w.ShowDialog()
+    return $script:FixDlg.Result
+}
+
+function Start-FixAll([string]$Scope) {
+    $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
+    $script:Window.IsEnabled = $false   # no second click while fixes run
+    try {
+        $r = Invoke-FixAll -Scope $Scope -OnStep { param($f, $i, $n) Set-Status "Fixing $i of ${n}: $($f.Actions[0].Label) - $($f.Title) ..." } -OnDone { param($f) Update-Card $f; Update-Header }
+    } finally { $script:Window.IsEnabled = $true; $script:Window.Cursor = $null }
+    Update-Header
+    Set-Status ("Fix all done: $($r.Fixed) of $($r.Total) fixed" + $(if ($r.Partial) { ", $($r.Partial) finish after a reboot" }) + $(if ($r.Failed) { ", $($r.Failed) FAILED (see the red cards)" }) + '. Click Rescan to verify.')
+}
+
 function Show-AuditWindow {
     Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase
     $esc = { param($s) [System.Security.SecurityElement]::Escape([string]$s) }
@@ -1935,7 +2122,7 @@ function Show-AuditWindow {
     <Border DockPanel.Dock="Top" Background="#1e293b" Padding="20,8">
       <DockPanel>
         <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
-          <Button x:Name="btnFixHigh" Content="Fix all HIGH" Style="{StaticResource Btn}" Background="#dc2626"/>
+          <Button x:Name="btnFixAll" Content="Fix all..." Style="{StaticResource Btn}" Background="#dc2626"/>
           <Button x:Name="btnRescan" Content="Rescan" Style="{StaticResource Btn}"/>
           <Button x:Name="btnReport" Content="Open report" Style="{StaticResource Btn}"/>
           <Button x:Name="btnQuarantine" Content="Open quarantine" Style="{StaticResource Btn}"/>
@@ -1956,7 +2143,7 @@ function Show-AuditWindow {
 "@
     $window = [System.Windows.Markup.XamlReader]::Load((New-Object System.Xml.XmlNodeReader $xaml))
     $ui = @{}
-    foreach ($n in 'tbSub', 'bdRisk', 'tbRisk', 'tbCounts', 'btnFixHigh', 'btnRescan', 'btnReport', 'btnQuarantine', 'cbFilter', 'btnClose', 'tbStatus', 'spList', 'svList') { $ui[$n] = $window.FindName($n) }
+    foreach ($n in 'tbSub', 'bdRisk', 'tbRisk', 'tbCounts', 'btnFixAll', 'btnRescan', 'btnReport', 'btnQuarantine', 'cbFilter', 'btnClose', 'tbStatus', 'spList', 'svList') { $ui[$n] = $window.FindName($n) }
     $script:UI = $ui; $script:Window = $window; $script:CardUi = @{}; $script:LastReport = ''
 
     $os = Get-WmiObject Win32_OperatingSystem -ErrorAction SilentlyContinue
@@ -1982,14 +2169,9 @@ function Show-AuditWindow {
         Build-List; Update-Header
         Set-Status "Rescan complete: $(@($script:Findings | Where-Object { $_.Severity -ne 'INFO' }).Count) item(s). ($keepLog fix action(s) this session are kept in the report.)"
     })
-    $ui.btnFixHigh.Add_Click({
-        $todo = @($script:Findings | Where-Object { $_.Severity -eq 'HIGH' -and $_.Status -eq 'Open' -and $_.Actions.Count })
-        if (-not $todo.Count) { return }
-        $list = ($todo | Select-Object -First 15 | ForEach-Object { "- $($_.Actions[0].Label): $($_.Title)" }) -join "`n"
-        $r = [System.Windows.MessageBox]::Show("Run the first (recommended) fix for $($todo.Count) HIGH item(s)?`n`n$list`n`nFiles are quarantined and registry changes backed up, so this can be undone.", 'Fix all HIGH', 'YesNo', 'Warning')
-        if ($r -ne 'Yes') { return }
-        foreach ($f in $todo) { Invoke-CardAction $f $f.Actions[0] $false }
-        Set-Status "Done: $(@($todo | Where-Object { $_.Status -eq 'Fixed' }).Count) fixed, $(@($todo | Where-Object { $_.Status -eq 'Failed' }).Count) failed. Click Rescan to verify."
+    $ui.btnFixAll.Add_Click({
+        $scope = Show-FixAllDialog
+        if ($scope) { Start-FixAll $scope }
     })
 
     Build-List

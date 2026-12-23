@@ -53,8 +53,13 @@ No option needed.
   `Delete task`, `Remove service`, `Full removal` for ScreenConnect, `Disable RDP`,
   `Remove exclusion`, ...) ask once, run **in-process** (the window is already
   elevated), and the card then shows **FIXED / FAILED / PARTIAL** with the result.
-- **Fix all HIGH** runs the recommended fix for every HIGH item after one
-  confirmation. **Rescan** re-runs every scan to verify.
+- **Fix all...** asks which findings to fix - **All High**, **All Medium and up**
+  or **All** (High, Medium and Low) - and lists exactly what will run before you
+  confirm. It runs the recommended (first) fix of each, whole programs first, and
+  skips anything an earlier fix already removed. INFO items (your own tools) are
+  never touched; findings without an automatic fix are left for you to check.
+- After every fix the other findings are re-checked, so one that covered the same
+  program is marked fixed too. **Rescan** re-runs every scan to verify.
 - **Nothing is deleted outright.** Files and folders are moved to
   `C:\ProgramData\NerdyNeighbor\RemoteAccessAudit\quarantine\<run>` and executables
   renamed `.quarantined`; registry keys and task XML are exported to `...\backup\<run>`
