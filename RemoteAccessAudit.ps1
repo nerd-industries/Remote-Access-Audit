@@ -32,7 +32,7 @@ try {
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-$RAA_Version = '3.1.7'
+$RAA_Version = '3.1.8'
 $RAA_Source  = 'https://api.github.com/repos/nerd-industries/Remote-Access-Audit/contents/RemoteAccessAudit.ps1'
 
 function Test-IsAdmin {
@@ -620,6 +620,16 @@ function Stop-ProcessesUsing([string]$Path) {
     return $n
 }
 
+function Test-ProtectedPath([string]$Path) {
+    # Under Program Files or Windows, and no folder on the way is a link
+    if ((Test-UserWritablePath $Path) -or $Path -match '\\[. ]+(\\|$)|[/~]') { return $false }
+    if (-not @(@($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:windir) | Where-Object { $_ -and $Path.StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) }).Count) { return $false }
+    for ($p = $Path; $p -and $p.Length -gt 3; $p = [IO.Path]::GetDirectoryName($p)) {
+        try { if ([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint) { return $false } } catch { return $false }
+    }
+    return $true
+}
+
 function Invoke-Quarantine {
     # Move a file or folder into the quarantine folder and neuter executables
     # (append .quarantined). Locked files are scheduled for deletion at reboot.
@@ -636,7 +646,8 @@ function Invoke-Quarantine {
         if (Test-Path -LiteralPath $dest -PathType Leaf) {
             Rename-Item -LiteralPath $dest -NewName ((Split-Path $dest -Leaf) + '.quarantined') -ErrorAction SilentlyContinue
         } else {
-            Get-ChildItem -LiteralPath $dest -Recurse -Force -File -ErrorAction SilentlyContinue |
+            # Get-FilesSafe never follows links: a planted junction must not lead us to other files
+            Get-FilesSafe -Root $dest -Extensions @() | ForEach-Object { $_.File } |
                 Where-Object { $_.Extension -match '^\.(exe|dll|scr|com|bat|cmd|vbs|js|ps1|hta|msi)$' } |
                 ForEach-Object { Rename-Item -LiteralPath $_.FullName -NewName ($_.Name + '.quarantined') -ErrorAction SilentlyContinue }
         }
@@ -644,16 +655,25 @@ function Invoke-Quarantine {
     } catch {
         $err = $_.Exception.Message
         $sched = 0
+        # Windows deletes scheduled paths as SYSTEM at boot. If normal users can change the
+        # folder, they could swap it for a link to something else first - so only protected ones.
+        $canSchedule = Test-ProtectedPath $Path
         if (Test-Path -LiteralPath $Path -PathType Leaf) {
-            if ([NNAudit.Native]::MoveFileEx($Path, [NullString]::Value, 4)) { $sched = 1 }
+            if ($canSchedule -and [NNAudit.Native]::MoveFileEx($Path, [NullString]::Value, 4)) { $sched = 1 }
+        } elseif ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            [IO.Directory]::Delete($Path)   # the folder is itself a link: remove only the link
         } else {
-            Get-ChildItem -LiteralPath $Path -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue; if (Test-Path -LiteralPath $_.FullName) { if ([NNAudit.Native]::MoveFileEx($_.FullName, [NullString]::Value, 4)) { $sched++ } } }
-            Remove-Item -LiteralPath $Path -Recurse -Force -ErrorAction SilentlyContinue
-            if (Test-Path -LiteralPath $Path) { [void][NNAudit.Native]::MoveFileEx($Path, [NullString]::Value, 4) }
+            foreach ($x in @(Get-FilesSafe -Root $Path -Extensions @())) {
+                $file = $x.File.FullName
+                Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
+                if ($canSchedule -and (Test-Path -LiteralPath $file) -and [NNAudit.Native]::MoveFileEx($file, [NullString]::Value, 4)) { $sched++ }
+            }
+            try { [IO.Directory]::Delete($Path, $true) } catch {}   # removes links without following them
+            if ($canSchedule -and (Test-Path -LiteralPath $Path)) { [void][NNAudit.Native]::MoveFileEx($Path, [NullString]::Value, 4) }
         }
         if (-not (Test-Path -LiteralPath $Path)) { return "Deleted $Path (could not move to quarantine: $err)" }
         if ($sched) { return "PARTIAL: $Path is locked; $sched file(s) will be deleted at the next reboot" }
-        throw "Could not remove $Path : $err"
+        throw "Could not remove $Path : $err$(if (-not $canSchedule) { ' Close the program using it (or reboot) and run this fix again.' })"
     }
 }
 
