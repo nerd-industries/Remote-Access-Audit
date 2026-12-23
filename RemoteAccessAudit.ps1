@@ -32,7 +32,7 @@ try {
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-$RAA_Version = '3.1.8'
+$RAA_Version = '3.1.9'
 $RAA_Source  = 'https://api.github.com/repos/nerd-industries/Remote-Access-Audit/contents/RemoteAccessAudit.ps1'
 
 function Test-IsAdmin {
@@ -620,12 +620,46 @@ function Stop-ProcessesUsing([string]$Path) {
     return $n
 }
 
+function Test-IsLink([string]$Path) {
+    return [bool]([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint)
+}
+
+function Test-AdminOnlyAcl([string]$Path) {
+    # Only SYSTEM, Administrators or TrustedInstaller own it or can change it
+    $trusted = 'S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    $sid = [Security.Principal.SecurityIdentifier]
+    $acl = if ([IO.Directory]::Exists($Path)) { [IO.Directory]::GetAccessControl($Path) } else { [IO.File]::GetAccessControl($Path) }
+    if ($trusted -notcontains $acl.GetOwner($sid).Value) { return $false }
+    foreach ($r in $acl.GetAccessRules($true, $true, $sid)) {
+        if ($r.AccessControlType -ne 'Allow' -or $trusted -contains $r.IdentityReference.Value) { continue }
+        if ($r.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+        # write/create/append, delete, change permissions, take ownership, generic write/all
+        if ([int]$r.FileSystemRights -band 0x500D0156) { return $false }
+    }
+    return $true
+}
+
+function Get-QuarantineFolder {
+    # Admin-only, so nobody can swap things around while we work in it
+    $root = Join-Path $DataDir 'quarantine'
+    foreach ($d in (Split-Path $DataDir -Parent), $DataDir, $root) {
+        [void][IO.Directory]::CreateDirectory($d)
+        if (Test-IsLink $d) { throw "$d is a link to another folder - not using it for quarantine. Remove it first." }
+    }
+    $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+    [IO.Directory]::SetAccessControl($root, $acl)
+    [void][IO.Directory]::CreateDirectory($QuarantineDir)
+    return $QuarantineDir
+}
+
 function Test-ProtectedPath([string]$Path) {
-    # Under Program Files or Windows, and no folder on the way is a link
+    # Under Program Files or Windows, no folder on the way is a link, and Windows'
+    # own permissions say normal users cannot change any of it. Unsure = no.
     if ((Test-UserWritablePath $Path) -or $Path -match '\\[. ]+(\\|$)|[/~]') { return $false }
     if (-not @(@($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:windir) | Where-Object { $_ -and $Path.StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) }).Count) { return $false }
     for ($p = $Path; $p -and $p.Length -gt 3; $p = [IO.Path]::GetDirectoryName($p)) {
-        try { if ([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint) { return $false } } catch { return $false }
+        try { if ((Test-IsLink $p) -or -not (Test-AdminOnlyAcl $p)) { return $false } } catch { return $false }
     }
     return $true
 }
@@ -636,15 +670,21 @@ function Invoke-Quarantine {
     param([string]$Path)
     # MoveFileEx needs a real NULL for "delete at reboot"; PowerShell would pass $null as ""
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return "Already gone: $Path" }
+    if ([IO.Directory]::Exists($Path) -and (Test-IsLink $Path)) {
+        [IO.Directory]::Delete($Path)   # a link to another folder: remove the link, never touch what it points at
+        return "Removed the folder link $Path (the folder it pointed to was not touched)"
+    }
     $killed = Stop-ProcessesUsing $Path
     if ($killed) { Start-Sleep -Milliseconds 800 }
-    New-Item -ItemType Directory -Path $QuarantineDir -Force -ErrorAction SilentlyContinue | Out-Null
-    $leaf = Split-Path $Path -Leaf
-    $dest = Join-Path $QuarantineDir ("{0}_{1}" -f (Get-Random -Maximum 99999), $leaf)
+    # an unguessable name: the item keeps its old permissions after the move
+    $dest = Join-Path (Get-QuarantineFolder) ("{0}_{1}" -f [guid]::NewGuid().ToString('N'), (Split-Path $Path -Leaf))
     try {
         Move-Item -LiteralPath $Path -Destination $dest -Force -ErrorAction Stop
         if (Test-Path -LiteralPath $dest -PathType Leaf) {
             Rename-Item -LiteralPath $dest -NewName ((Split-Path $dest -Leaf) + '.quarantined') -ErrorAction SilentlyContinue
+        } elseif (Test-IsLink $dest) {
+            [IO.Directory]::Delete($dest)   # swapped for a link at the last moment
+            return "Removed the folder link $Path (the folder it pointed to was not touched)"
         } else {
             # Get-FilesSafe never follows links: a planted junction must not lead us to other files
             Get-FilesSafe -Root $dest -Extensions @() | ForEach-Object { $_.File } |
@@ -654,26 +694,24 @@ function Invoke-Quarantine {
         return "Quarantined $Path -> $dest" + $(if ($killed) { " (stopped $killed process(es) first)" } else { '' })
     } catch {
         $err = $_.Exception.Message
-        $sched = 0
+        $sched = 0; $left = 0
         # Windows deletes scheduled paths as SYSTEM at boot. If normal users can change the
         # folder, they could swap it for a link to something else first - so only protected ones.
         $canSchedule = Test-ProtectedPath $Path
         if (Test-Path -LiteralPath $Path -PathType Leaf) {
             if ($canSchedule -and [NNAudit.Native]::MoveFileEx($Path, [NullString]::Value, 4)) { $sched = 1 }
-        } elseif ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            [IO.Directory]::Delete($Path)   # the folder is itself a link: remove only the link
-        } else {
+        } elseif ($canSchedule) {
             foreach ($x in @(Get-FilesSafe -Root $Path -Extensions @())) {
                 $file = $x.File.FullName
+                if (-not (Test-ProtectedPath $file)) { $left++; continue }
                 Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue
-                if ($canSchedule -and (Test-Path -LiteralPath $file) -and [NNAudit.Native]::MoveFileEx($file, [NullString]::Value, 4)) { $sched++ }
+                if (Test-Path -LiteralPath $file) { if ([NNAudit.Native]::MoveFileEx($file, [NullString]::Value, 4)) { $sched++ } else { $left++ } }
             }
-            try { [IO.Directory]::Delete($Path, $true) } catch {}   # removes links without following them
-            if ($canSchedule -and (Test-Path -LiteralPath $Path)) { [void][NNAudit.Native]::MoveFileEx($Path, [NullString]::Value, 4) }
+            if ($sched) { [void][NNAudit.Native]::MoveFileEx($Path, [NullString]::Value, 4) }
         }
         if (-not (Test-Path -LiteralPath $Path)) { return "Deleted $Path (could not move to quarantine: $err)" }
-        if ($sched) { return "PARTIAL: $Path is locked; $sched file(s) will be deleted at the next reboot" }
-        throw "Could not remove $Path : $err$(if (-not $canSchedule) { ' Close the program using it (or reboot) and run this fix again.' })"
+        if ($sched -and -not $left) { return "PARTIAL: $Path is locked; $sched file(s) will be deleted at the next reboot" }
+        throw "Could not remove $Path : $err$(if (-not $canSchedule -or $left) { ' Close the program using it (or reboot) and run this fix again.' })"
     }
 }
 
