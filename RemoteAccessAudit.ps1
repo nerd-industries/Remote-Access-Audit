@@ -32,7 +32,7 @@ try {
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-$RAA_Version = '3.1.4'
+$RAA_Version = '3.1.5'
 $RAA_Source  = 'https://api.github.com/repos/nerd-industries/Remote-Access-Audit/contents/RemoteAccessAudit.ps1'
 
 function Test-IsAdmin {
@@ -703,8 +703,16 @@ function Invoke-Uninstaller {
     elseif ($D.Uninstall) { $cmd = $D.Uninstall }
     if (-not $cmd) { throw 'No uninstall command registered for this program.' }
     if ($cmd -match '(?i)msiexec(\.exe)?\s+/[ix]\s*(\{[0-9A-F-]+\})') { $cmd = "msiexec.exe /x $($matches[2]) /qn /norestart" }
+    $safe = Get-SafeUninstall "$($D.Key)" "$($D.MsiCode)" $(if ($D.Quiet) { $D.Quiet } else { $D.Uninstall })
+    if ($safe) {
+        $cmd = "$($safe.Exe) $($safe.Arguments)"
+        $start = @{ FilePath = $safe.Exe }; if ($safe.Arguments) { $start.ArgumentList = $safe.Arguments }
+    } else {
+        # anything else only gets here when the tech clicked it on its own card
+        $start = @{ FilePath = "$env:windir\System32\cmd.exe"; ArgumentList = '/c', "`"$cmd`"" }
+    }
     Write-Log "Running uninstaller: $cmd" -Quiet
-    $p = Start-Process -FilePath "$env:windir\System32\cmd.exe" -ArgumentList '/c', "`"$cmd`"" -PassThru -WindowStyle Normal
+    $p = Start-Process @start -PassThru -WindowStyle Normal
     if (-not $p.WaitForExit(900000)) { return "Uninstaller still running after 15 minutes: $cmd" }
     $code = $p.ExitCode
     # Read the actual Programs and Features list, as the user would see it. Do NOT
@@ -1296,7 +1304,7 @@ function Scan-RemoteToolFiles {
                     param($D)
                     $r = New-Object System.Collections.ArrayList
                     foreach ($e in (Get-UninstallEntries | Where-Object { $_.Name -match 'ScreenConnect|ConnectWise Control' })) {
-                        if (-not (Test-SafeUninstall $e.Key $e.MsiCode $(if ($e.Quiet) { $e.Quiet } else { $e.Uninstall }))) { [void]$r.Add("Skipped the uninstaller of $($e.Name): check its command on its own card"); continue }
+                        if (-not (Get-SafeUninstall $e.Key $e.MsiCode $(if ($e.Quiet) { $e.Quiet } else { $e.Uninstall }))) { [void]$r.Add("Skipped the uninstaller of $($e.Name): check its command on its own card"); continue }
                         try { [void]$r.Add((Invoke-Uninstaller @{ Name = $e.Name; Key = $e.Key; MsiCode = $e.MsiCode; Quiet = $e.Quiet; Uninstall = $e.Uninstall })) } catch { [void]$r.Add("Uninstaller: $($_.Exception.Message)") }
                     }
                     if (Get-Service -Name $D.Service -ErrorAction SilentlyContinue) { [void]$r.Add((Remove-ServiceSafe -Name $D.Service)) }
@@ -1699,30 +1707,31 @@ function Update-ResolvedFindings {
 # "Fix all" scopes: which severities each choice covers
 $FixScopes = [ordered]@{ High = @('HIGH'); Medium = @('HIGH', 'MEDIUM'); All = @('HIGH', 'MEDIUM', 'LOW') }
 
-function Test-SafeUninstall([string]$Key, [string]$MsiCode, [string]$Command) {
+function Get-SafeUninstall([string]$Key, [string]$MsiCode, [string]$Command) {
     # May this uninstall run as administrator without someone reading it first?
-    # Only machine-wide entries that use Windows Installer, or a program (not a
-    # script host) in a folder normal users cannot write to. Anything else: no.
-    if ($Key -notlike 'HKEY_LOCAL_MACHINE\*') { return $false }
-    if ($MsiCode) { return ($MsiCode -match '^\{[0-9A-Fa-f-]+\}$') }
-    if ($Command -match '(?i)^\s*"?([a-z]:\\windows\\(system32|syswow64)\\)?msiexec(\.exe)?"?\s+/[ix]\s*\{[0-9A-F-]+\}[^&|<>^%]*$') { return $true }
-    if ($Command -match '[&|<>^%~/]\.\.|[&|<>^%~]|\\\.\.?\\|[\r\n]') { return $false }
-    if ($Command -notmatch '^\s*"([A-Za-z]:\\[^"]+?\.exe)"(\s.*)?$' -and $Command -notmatch '^\s*([A-Za-z]:\\[^"]+?\.exe)(\s.*)?$') { return $false }
-    $exe = $matches[1]; $rest = "$($matches[2])"
-    $okDirs = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
-    if (-not @($okDirs | Where-Object { $exe.StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) }).Count) { return $false }
-    if ($exe -match '(?i)\\(cmd|powershell|pwsh|rundll32|wscript|cscript|mshta|regsvr32)\.exe$') { return $false }
-    foreach ($m in [regex]::Matches($rest, '(?i)[a-z]:\\[^"]*|\\\\[^"\s]+')) {   # any path in the arguments must be protected too
-        if (-not @($okDirs | Where-Object { $m.Value.StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) }).Count) { return $false }
-    }
-    return $true
+    # Returns the exact program + arguments to start, or nothing. The command is
+    # taken apart once and started directly (no cmd.exe), so what was checked is
+    # what runs. Accepted: machine-wide entries that use Windows Installer, or a
+    # program under Program Files (not a script host) with plain switches only.
+    if ($Key -notlike 'HKEY_LOCAL_MACHINE\*') { return }
+    $guid = ''
+    if ($MsiCode) { if ($MsiCode -match '^\{[0-9A-Fa-f-]+\}$') { $guid = $MsiCode } else { return } }
+    elseif ($Command -match '(?i)^\s*"?([a-z]:\\windows\\(system32|syswow64)\\)?msiexec(\.exe)?"?\s+/[ix]\s*(\{[0-9A-F-]+\})') { $guid = $matches[4] }
+    if ($guid) { return [pscustomobject]@{ Exe = "$env:windir\System32\msiexec.exe"; Arguments = "/x $guid /qn /norestart" } }
+    if ($Command -notmatch '^\s*"([^"]+)"(\s.*)?$' -and $Command -notmatch '(?i)^\s*([^"]+?\.exe)(\s.*)?$') { return }
+    $exe = $matches[1]; $rest = "$($matches[2])".Trim()
+    if ($exe -notmatch '(?i)^[a-z]:\\[^"/:*?<>|%~^&\x00-\x1f]+\.exe$' -or $exe -match '\\[. ]+\\') { return }
+    if (-not @(@($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ -and $exe.StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) }).Count) { return }
+    if ($exe -match '(?i)\\(cmd|powershell|pwsh|rundll32|wscript|cscript|mshta|regsvr32)\.exe$') { return }
+    if ($rest -notmatch '^([/-]{0,2}[A-Za-z0-9_-]+([=:][A-Za-z0-9_-]+)?(\s+|$))*$') { return }
+    return [pscustomobject]@{ Exe = $exe; Arguments = $rest }
 }
 
 function Test-NeedsOwnClick($Finding) {
     # Fixes that must never run in bulk - the tech reads the card and clicks it.
     $d = $Finding.Actions[0].Data
     if ($Finding.Key -like 'app|*') {
-        return -not (Test-SafeUninstall ($Finding.Key -split '\|', 2)[1] $d.MsiCode $(if ($d.Quiet) { $d.Quiet } else { $d.Uninstall }))
+        return -not (Get-SafeUninstall ($Finding.Key -split '\|', 2)[1] $d.MsiCode $(if ($d.Quiet) { $d.Quiet } else { $d.Uninstall }))
     }
     # Stopping part of Windows itself (e.g. the svchost behind Remote Desktop) can take other services down
     if ($d.Pid -and $d.Path -and $d.Path -like "$env:windir\*") { return $true }
