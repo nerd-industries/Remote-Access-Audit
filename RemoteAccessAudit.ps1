@@ -32,7 +32,7 @@ try {
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-$RAA_Version = '3.1.1'
+$RAA_Version = '3.1.2'
 $RAA_Source  = 'https://api.github.com/repos/nerd-industries/Remote-Access-Audit/contents/RemoteAccessAudit.ps1'
 
 function Test-IsAdmin {
@@ -734,8 +734,11 @@ function Remove-ScheduledTaskSafe([string]$TaskPath, [string]$File) {
 #  Fix action builders (each returns a New-FixAction)
 # ---------------------------------------------------------------------------
 function Act-KillProcess([int]$ProcessId, [string]$Name) {
-    New-FixAction -Label 'Stop process' -Description "Stops $Name (PID $ProcessId) and its child processes." -Data @{ Pid = $ProcessId } -Script {
+    New-FixAction -Label 'Stop process' -Description "Stops $Name (PID $ProcessId) and its child processes." -Data @{ Pid = $ProcessId; Name = $Name } -Script {
         param($D)
+        # Windows reuses process ids: make sure this is still the same program
+        $now = Get-WmiObject Win32_Process -Filter "ProcessId=$($D.Pid)" -ErrorAction SilentlyContinue
+        if (-not $now -or ($D.Name -notlike 'PID *' -and $now.Name -ne $D.Name)) { return "Already stopped ($($D.Name))" }
         $out = & taskkill.exe /PID $D.Pid /F /T 2>&1
         if ($LASTEXITCODE -ne 0 -and (Get-Process -Id $D.Pid -ErrorAction SilentlyContinue)) { throw ($out | Out-String).Trim() }
         "Stopped PID $($D.Pid)"
@@ -1284,7 +1287,7 @@ function Scan-RemoteToolFiles {
                 New-FixAction -Label 'Full removal' -Description "Stops + deletes service '$($svc.Name)', runs the ScreenConnect uninstaller silently, removes ScreenConnect LSA packages, quarantines $dir and ScreenConnect AppData folders, removes HKLM\SOFTWARE\ScreenConnect. Reboot afterwards." -Data @{ Service = $svc.Name; Dir = $dir } -Script {
                     param($D)
                     $r = New-Object System.Collections.ArrayList
-                    foreach ($e in (Get-UninstallEntries | Where-Object { $_.Name -match 'ScreenConnect|ConnectWise Control' })) {
+                    foreach ($e in (Get-UninstallEntries | Where-Object { $_.Key -like 'HKEY_LOCAL_MACHINE\*' -and $_.Name -match 'ScreenConnect|ConnectWise Control' })) {
                         try { [void]$r.Add((Invoke-Uninstaller @{ Name = $e.Name; Key = $e.Key; MsiCode = $e.MsiCode; Quiet = $e.Quiet; Uninstall = $e.Uninstall })) } catch { [void]$r.Add("Uninstaller: $($_.Exception.Message)") }
                     }
                     if (Get-Service -Name $D.Service -ErrorAction SilentlyContinue) { [void]$r.Add((Remove-ServiceSafe -Name $D.Service)) }
@@ -1660,9 +1663,8 @@ function Test-FindingResolved {
         { $_ -in 'file', 'startup' } { return -not (Test-Path -LiteralPath $rest) }
         'task'      { return -not (Test-Path -LiteralPath (Join-Path $env:windir "System32\Tasks$rest")) }
         'run'       { $k, $n = $rest -split '\|', 2; $i = Get-Item -LiteralPath "Registry::$k" -ErrorAction SilentlyContinue; return -not ($i -and $i.GetValueNames() -contains $n) }
-        'tool-proc' { $path = ($rest -split '\|', 2)[1]; return -not @($Live | Where-Object { $_.ExecutablePath -eq $path }).Count }
-        'traffic'   { return -not @($Live | Where-Object { $_.ExecutablePath -eq $rest }).Count }
-        'proc'      { return (-not @($Live | Where-Object { $_.ExecutablePath -eq $rest }).Count -and -not (Test-Path -LiteralPath $rest)) }
+        'tool-proc' { $path = ($rest -split '\|', 2)[1]; return (-not @($Live | Where-Object { $_.ExecutablePath -eq $path }).Count -and -not (Test-Path -LiteralPath $path)) }
+        { $_ -in 'proc', 'traffic' }    { return (-not @($Live | Where-Object { $_.ExecutablePath -eq $rest }).Count -and -not (Test-Path -LiteralPath $rest)) }
         'listen'    { $n = ($rest -split '\|', 2)[1]; return -not @($Live | Where-Object { $_.Name -eq $n -or "PID $($_.ProcessId)" -eq $n }).Count }
         'conn'      { $id = ($rest -split '\|')[0]; return -not @($Live | Where-Object { "$($_.ProcessId)" -eq $id }).Count }
     }
@@ -1688,13 +1690,24 @@ function Update-ResolvedFindings {
 # "Fix all" scopes: which severities each choice covers
 $FixScopes = [ordered]@{ High = @('HIGH'); Medium = @('HIGH', 'MEDIUM'); All = @('HIGH', 'MEDIUM', 'LOW') }
 
+function Test-NeedsOwnClick($Finding) {
+    # Uninstall commands that any program of the user could have planted (per-user
+    # uninstall entry, or an uninstaller in a user-writable folder) would run as
+    # administrator. Never in bulk: the tech must read the command and click it.
+    if ($Finding.Key -notlike 'app|*') { return $false }
+    if ($Finding.Key -notlike 'app|HKEY_LOCAL_MACHINE\*') { return $true }
+    $d = $Finding.Actions[0].Data
+    if ($d.MsiCode) { return $false }
+    return (Test-UserWritablePath (Get-ExeFromCommand $(if ($d.Quiet) { $d.Quiet } else { $d.Uninstall })))
+}
+
 function Get-FixAllTargets([string]$Scope) {
     # Unfixed findings in the scope that have a fix, in the order that works best:
     # remove whole programs first, then what starts them, then leftovers on disk.
     # INFO (your own tools) is never included; failed items are tried again.
     $rank = @{ 'sc' = 0; 'app' = 1; 'svc' = 2; 'task' = 3; 'run' = 3; 'startup' = 3; 'tool-proc' = 4; 'proc' = 4; 'listen' = 4; 'conn' = 4; 'traffic' = 4; 'file' = 6; 'folders' = 7 }
     $sev = $FixScopes[$Scope]
-    return @($script:Findings | Where-Object { $sev -contains $_.Severity -and $_.Status -in 'Open', 'Failed' -and $_.Actions.Count } |
+    return @($script:Findings | Where-Object { $sev -contains $_.Severity -and $_.Status -in 'Open', 'Failed' -and $_.Actions.Count -and -not (Test-NeedsOwnClick $_) } |
         Sort-Object { $r = $rank[($_.Key -split '\|', 2)[0]]; if ($null -eq $r) { 5 } else { $r } }, { -$SevRank[$_.Severity] }, Id)
 }
 
@@ -2024,11 +2037,11 @@ function Update-FixAllPreview {
     $d = $script:FixDlg
     $d.Scope = @('High', 'Medium', 'All' | Where-Object { $d["rb$_"].IsChecked })[0]
     $todo = @(); if ($d.Scope) { $todo = @(Get-FixAllTargets $d.Scope) }
-    $d.tbList.Text = ($todo | ForEach-Object { "[$($_.Severity)] $($_.Actions[0].Label): $($_.Title)" }) -join "`r`n"
+    $d.tbList.Text = ($todo | ForEach-Object { "[$($_.Severity)] $($_.Actions[0].Label): $($_.Title)`r`n        $($_.Actions[0].Description)" }) -join "`r`n"
     $sev = $FixScopes["$($d.Scope)"]
-    $manual = @($script:Findings | Where-Object { $sev -contains $_.Severity -and $_.Status -ne 'Fixed' -and -not $_.Actions.Count }).Count
+    $manual = @($script:Findings | Where-Object { $sev -contains $_.Severity -and $_.Status -ne 'Fixed' -and (-not $_.Actions.Count -or (Test-NeedsOwnClick $_)) }).Count
     $d.tbNote.Text = 'Files are quarantined and registry changes are backed up first. Your own trusted tools (INFO) are never touched. If you are connected through one of these tools, it will disconnect you.' +
-        $(if ($manual) { " $manual item(s) have no automatic fix and are left for you to check." } else { '' })
+        $(if ($manual) { " $manual item(s) are not included: they have no automatic fix, or their uninstall command must be checked and clicked on its own card." } else { '' })
     $d.btnRun.Content = "Run $($todo.Count) fix$(if ($todo.Count -ne 1) { 'es' })"
     $d.btnRun.IsEnabled = [bool]$todo.Count
 }

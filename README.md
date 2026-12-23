@@ -57,7 +57,9 @@ No option needed.
   or **All** (High, Medium and Low) - and lists exactly what will run before you
   confirm. It runs the recommended (first) fix of each, whole programs first, and
   skips anything an earlier fix already removed. INFO items (your own tools) are
-  never touched; findings without an automatic fix are left for you to check.
+  never touched; findings without an automatic fix are left for you to check, and
+  so are per-user uninstall entries and uninstallers in user-writable folders:
+  malware could plant those, so read the command and click them individually.
 - After every fix the other findings are re-checked, so one that covered the same
   program is marked fixed too. **Rescan** re-runs every scan to verify.
 - **Nothing is deleted outright.** Files and folders are moved to
