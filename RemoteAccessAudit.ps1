@@ -20,7 +20,7 @@
 #    - Self-elevates (one UAC prompt), runs every scan, opens the remediation
 #      window. Every Fix button runs real code in-process and shows the result
 #      on the finding. Files are QUARANTINED (not deleted) and registry values
-#      are backed up first, under C:\ProgramData\NerdyNeighbor\RemoteAccessAudit.
+#      are backed up first, under C:\Program Files\NerdyNeighbor\RemoteAccessAudit.
 #    - Saves an HTML + JSON report when the window closes.
 #    - Works on Windows 7 SP1 (WMF 5.1), 8.1, 10 and 11. Every scan has a
 #      Windows 7 code path; anything that could not be checked is listed in the
@@ -32,7 +32,7 @@ try {
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-$RAA_Version = '3.1.9'
+$RAA_Version = '3.1.10'
 $RAA_Source  = 'https://api.github.com/repos/nerd-industries/Remote-Access-Audit/contents/RemoteAccessAudit.ps1'
 
 function Test-IsAdmin {
@@ -93,8 +93,10 @@ if ($PSVersionTable.PSVersion.Major -lt 3) {
 $ProgressPreference = 'SilentlyContinue'
 $RunStamp      = Get-Date -Format 'yyyy-MM-dd_HH-mm-ss'
 $DataDir       = Join-Path $env:ProgramData 'NerdyNeighbor\RemoteAccessAudit'
-$BackupDir     = Join-Path $DataDir "backup\$RunStamp"
-$QuarantineDir = Join-Path $DataDir "quarantine\$RunStamp"
+# Quarantine and backups live under Program Files: normal users cannot plant folders or links there
+$KeepDir       = Join-Path $env:ProgramFiles 'NerdyNeighbor\RemoteAccessAudit'
+$BackupDir     = Join-Path $KeepDir "backup\$RunStamp"
+$QuarantineDir = Join-Path $KeepDir "quarantine\$RunStamp"
 $LogFile       = Join-Path $env:ProgramData 'NerdyNeighbor\audit.log'
 $OutDir = if ($env:NN_AUDIT_OUT) { $env:NN_AUDIT_OUT }
           elseif ($Mode -eq 'report') { $DataDir }
@@ -252,6 +254,38 @@ namespace NNAudit {
     public static class Native {
         [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
         public static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, int dwFlags);
+        [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+        static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+        static extern uint GetFinalPathNameByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle h, System.Text.StringBuilder path, uint len, uint flags);
+        [DllImport("ntdll.dll")]
+        static extern int NtSetInformationFile(Microsoft.Win32.SafeHandles.SafeFileHandle h, IntPtr[] iosb, byte[] info, int len, int infoClass);
+        [DllImport("ntdll.dll")]
+        static extern int RtlNtStatusToDosError(int status);
+        // Opens exactly this file or folder (never through a link) and changes it through that
+        // handle, so swapping a folder for a link meanwhile cannot redirect us to something else.
+        // Returns 0 or a Windows error code; -1 = the path goes through a link.
+        static int SetByHandle(string path, byte[] info, int infoClass) {
+            using (var h = CreateFile("\\\\?\\" + path, 0x00110080, 7, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero)) {
+                if (h.IsInvalid) return Marshal.GetLastWin32Error();
+                var sb = new System.Text.StringBuilder(32768);
+                uint n = GetFinalPathNameByHandle(h, sb, 32768, 0);
+                if (n == 0 || n >= 32768) return -1;
+                if (!string.Equals(sb.ToString(), "\\\\?\\" + path, StringComparison.OrdinalIgnoreCase)) return -1;
+                int st = NtSetInformationFile(h, new IntPtr[2], info, info.Length, infoClass);
+                return st == 0 ? 0 : RtlNtStatusToDosError(st);
+            }
+        }
+        // target: a bare name (stay in the same folder) or a full path on the same drive. Never overwrites.
+        public static int SafeRename(string path, string target) {
+            byte[] name = System.Text.Encoding.Unicode.GetBytes(target.IndexOf('\\') < 0 ? target : "\\??\\" + target);
+            int at = IntPtr.Size * 2;
+            byte[] info = new byte[at + 4 + name.Length + 8];
+            BitConverter.GetBytes(name.Length).CopyTo(info, at);
+            name.CopyTo(info, at + 4);
+            return SetByHandle(path, info, 10);
+        }
+        public static int SafeDelete(string path) { return SetByHandle(path, new byte[] { 1 }, 13); }
         [DllImport("wintrust.dll", SetLastError=true)]
         static extern bool CryptCATAdminAcquireContext(out IntPtr phCatAdmin, IntPtr pgSubsystem, uint dwFlags);
         [DllImport("wintrust.dll")]
@@ -605,7 +639,7 @@ function ConvertTo-PSReg([string]$Key) { if ($Key -like 'Registry::*') { return 
 function Backup-RegKey([string]$Key) {
     $native = ConvertTo-NativeReg $Key
     if (-not (Test-Path -LiteralPath (ConvertTo-PSReg $native))) { return }
-    New-Item -ItemType Directory -Path $BackupDir -Force -ErrorAction SilentlyContinue | Out-Null
+    [void](Get-KeepFolder $BackupDir)
     $name = ($native -replace '[\\/:*?"<>| ]', '_')
     if ($name.Length -gt 120) { $name = $name.Substring($name.Length - 120) }
     & reg.exe export $native (Join-Path $BackupDir "$name.reg") /y 2>&1 | Out-Null
@@ -639,18 +673,25 @@ function Test-AdminOnlyAcl([string]$Path) {
     return $true
 }
 
-function Get-QuarantineFolder {
-    # Admin-only, so nobody can swap things around while we work in it
-    $root = Join-Path $DataDir 'quarantine'
-    foreach ($d in (Split-Path $DataDir -Parent), $DataDir, $root) {
-        [void][IO.Directory]::CreateDirectory($d)
-        if (Test-IsLink $d) { throw "$d is a link to another folder - not using it for quarantine. Remove it first." }
+function Get-KeepFolder([string]$Dir) {
+    # Creates $Dir (this run's quarantine or backup folder) and makes sure only admins can touch it
+    $top = Split-Path $KeepDir -Parent
+    [void][IO.Directory]::CreateDirectory($top)
+    if (-not (Test-ProtectedPath $top)) { throw "$top can be changed by normal users or is a link - not using it. Check that folder first." }
+    if (-not [IO.Directory]::Exists($KeepDir)) {
+        [void][IO.Directory]::CreateDirectory($KeepDir)
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
+        [IO.Directory]::SetAccessControl($KeepDir, $acl)
     }
-    $acl = New-Object System.Security.AccessControl.DirectorySecurity
-    $acl.SetSecurityDescriptorSddlForm('O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)')
-    [IO.Directory]::SetAccessControl($root, $acl)
-    [void][IO.Directory]::CreateDirectory($QuarantineDir)
-    return $QuarantineDir
+    [void][IO.Directory]::CreateDirectory($Dir)
+    if (-not (Test-ProtectedPath $Dir)) { throw "$Dir can be changed by normal users or is a link - not using it. Check that folder first." }
+    return $Dir
+}
+
+function Assert-FileStep([int]$Code) {
+    if ($Code -eq -1) { throw 'the path goes through a folder link, so it was left alone. Check where that link points.' }
+    if ($Code) { throw (New-Object System.ComponentModel.Win32Exception $Code).Message }
 }
 
 function Test-ProtectedPath([string]$Path) {
@@ -670,28 +711,32 @@ function Invoke-Quarantine {
     param([string]$Path)
     # MoveFileEx needs a real NULL for "delete at reboot"; PowerShell would pass $null as ""
     if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return "Already gone: $Path" }
-    if ([IO.Directory]::Exists($Path) -and (Test-IsLink $Path)) {
-        [IO.Directory]::Delete($Path)   # a link to another folder: remove the link, never touch what it points at
+    $Path = [IO.Path]::GetFullPath($Path).TrimEnd('\')
+    $isDir = [IO.Directory]::Exists($Path)
+    if ($isDir -and (Test-IsLink $Path)) {
+        # a link to another folder: remove the link, never touch what it points at
+        Assert-FileStep ([NNAudit.Native]::SafeDelete($Path))
         return "Removed the folder link $Path (the folder it pointed to was not touched)"
     }
     $killed = Stop-ProcessesUsing $Path
     if ($killed) { Start-Sleep -Milliseconds 800 }
-    # an unguessable name: the item keeps its old permissions after the move
-    $dest = Join-Path (Get-QuarantineFolder) ("{0}_{1}" -f [guid]::NewGuid().ToString('N'), (Split-Path $Path -Leaf))
+    $leaf = Split-Path $Path -Leaf
+    $dest = Join-Path (Get-KeepFolder $QuarantineDir) ("{0}_{1}{2}" -f [guid]::NewGuid().ToString('N').Substring(0, 12), $leaf, $(if (-not $isDir) { '.quarantined' }))
     try {
-        Move-Item -LiteralPath $Path -Destination $dest -Force -ErrorAction Stop
-        if (Test-Path -LiteralPath $dest -PathType Leaf) {
-            Rename-Item -LiteralPath $dest -NewName ((Split-Path $dest -Leaf) + '.quarantined') -ErrorAction SilentlyContinue
-        } elseif (Test-IsLink $dest) {
-            [IO.Directory]::Delete($dest)   # swapped for a link at the last moment
-            return "Removed the folder link $Path (the folder it pointed to was not touched)"
-        } else {
-            # Get-FilesSafe never follows links: a planted junction must not lead us to other files
-            Get-FilesSafe -Root $dest -Extensions @() | ForEach-Object { $_.File } |
-                Where-Object { $_.Extension -match '^\.(exe|dll|scr|com|bat|cmd|vbs|js|ps1|hta|msi)$' } |
-                ForEach-Object { Rename-Item -LiteralPath $_.FullName -NewName ($_.Name + '.quarantined') -ErrorAction SilentlyContinue }
+        $code = [NNAudit.Native]::SafeRename($Path, $dest)
+        if ($code -eq 17) {   # on another drive: neutralise it where it is
+            $dest = "$Path.quarantined"
+            $code = [NNAudit.Native]::SafeRename($Path, "$leaf.quarantined")
         }
-        return "Quarantined $Path -> $dest" + $(if ($killed) { " (stopped $killed process(es) first)" } else { '' })
+        Assert-FileStep $code
+        $kept = 0
+        if ($isDir) {
+            foreach ($x in @(Get-FilesSafe -Root $dest -Extensions @())) {
+                if ($x.File.Extension -notmatch '^\.(exe|dll|scr|com|bat|cmd|vbs|js|ps1|hta|msi)$') { continue }
+                if ([NNAudit.Native]::SafeRename($x.File.FullName, $x.File.Name + '.quarantined')) { $kept++ }
+            }
+        }
+        return "Quarantined $Path -> $dest" + $(if ($killed) { " (stopped $killed process(es) first)" }) + $(if ($kept) { " ($kept program file(s) in it kept their name)" })
     } catch {
         $err = $_.Exception.Message
         $sched = 0; $left = 0
@@ -810,7 +855,7 @@ function Invoke-Uninstaller {
 }
 
 function Remove-ScheduledTaskSafe([string]$TaskPath, [string]$File) {
-    New-Item -ItemType Directory -Path $BackupDir -Force -ErrorAction SilentlyContinue | Out-Null
+    [void](Get-KeepFolder $BackupDir)
     if ($File -and (Test-Path -LiteralPath $File)) { Copy-Item -LiteralPath $File -Destination (Join-Path $BackupDir ('task_' + ($TaskPath -replace '[\\/:*?"<>| ]', '_') + '.xml')) -Force -ErrorAction SilentlyContinue }
     $out = & schtasks.exe /delete /tn "$TaskPath" /f 2>&1
     if ($LASTEXITCODE -ne 0) {
@@ -1680,7 +1725,7 @@ function Scan-NetworkConfig {
                 -Detail $(if ($sensitive.Count) { 'Some entries redirect bank / security / Microsoft sites to other addresses - classic hijack.' } else { 'Custom name overrides (often ad-blocking). Reset if unexpected.' }) `
                 -Evidence ([ordered]@{ 'Entries' = (($entries | Select-Object -First 15) -join ' | ') }) -Key 'hosts' -Actions @(
                     New-FixAction -Label 'Reset hosts file' -Description 'Backs up the hosts file and writes a default one.' -Script {
-                        param($D) New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
+                        param($D) [void](Get-KeepFolder $BackupDir)
                         $h = "$env:windir\System32\drivers\etc\hosts"
                         Copy-Item -LiteralPath $h -Destination (Join-Path $BackupDir 'hosts') -Force
                         Set-Content -LiteralPath $h -Value "# Default hosts file (reset by Remote Access Audit)`r`n127.0.0.1       localhost`r`n::1             localhost" -Encoding ASCII -ErrorAction Stop
@@ -1887,7 +1932,7 @@ function Esc([string]$s) { if (-not $s) { return '' }; return [System.Security.S
 function Get-ShortResult([string]$Result) {
     # "Label: long message -> quarantine path (backup in ...)" -> short, printable
     $r = $Result -replace '^[^:]{1,40}:\s*', ''
-    $r = $r -replace '\s*->\s*C:\\ProgramData\\NerdyNeighbor[^|]*', '' -replace '\s*\((backup|XML backup)[^)]*\)', '' -replace 'HKEY_USERS\\S-1-5-21-[\d-]+', 'HKCU' -replace 'HKEY_LOCAL_MACHINE', 'HKLM'
+    $r = $r -replace '\s*->\s*C:\\Program Files\\NerdyNeighbor[^|]*', '' -replace '\s*\((backup|XML backup)[^)]*\)', '' -replace 'HKEY_USERS\\S-1-5-21-[\d-]+', 'HKCU' -replace 'HKEY_LOCAL_MACHINE', 'HKLM'
     $r = $r -replace '(Quarantined|Deleted) \S:\\(?:[^|]*\\)?([^\\|]+?)(\s*\(|\s*\||$)', '$1 $2$3'
     $r = $r -replace '(HK[A-Z]+)\\\S*\\([^\\\s|]+)', '$1\...\$2'
     $r = ($r -replace '\s+', ' ').Trim()
@@ -2006,7 +2051,7 @@ h2{font-size:16px;margin:22px 0 6px}.ev td:first-child{white-space:nowrap;color:
         [void]$sb.Append("<div>&#10003; $(Esc $r.Name)$(if ($r.Error) { ' (error)' })</div>")
     }
     [void]$sb.Append('</div>')
-    [void]$sb.Append("<div class='pf'>Removed files are kept in quarantine (not deleted) and registry changes were backed up first: C:\ProgramData\NerdyNeighbor\RemoteAccessAudit. Run by $(Esc $RunBy) &middot; Remote Access Audit v$RAA_Version</div></div></body></html>")
+    [void]$sb.Append("<div class='pf'>Removed files are kept in quarantine (not deleted) and registry changes were backed up first: C:\Program Files\NerdyNeighbor\RemoteAccessAudit. Run by $(Esc $RunBy) &middot; Remote Access Audit v$RAA_Version</div></div></body></html>")
 
     $base = if ($BaseName) { $BaseName } else { Join-Path $OutDir "RemoteAccessAudit_$($Computer)_$RunStamp" }
     [IO.File]::WriteAllText("$base.html", $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
@@ -2298,8 +2343,8 @@ function Show-AuditWindow {
     $ui.cbFilter.Add_SelectionChanged({ Build-List })
     $ui.btnClose.Add_Click({ $script:Window.Close() })
     $ui.btnQuarantine.Add_Click({
-        New-Item -ItemType Directory -Path $DataDir -Force -ErrorAction SilentlyContinue | Out-Null
-        Start-Process explorer.exe $DataDir
+        try { [void](Get-KeepFolder $KeepDir) } catch {}
+        Start-Process explorer.exe "`"$KeepDir`""
     })
     $ui.btnReport.Add_Click({
         Set-Status 'Saving report...'

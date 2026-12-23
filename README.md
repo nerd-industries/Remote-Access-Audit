@@ -64,7 +64,7 @@ No option needed.
 - After every fix the other findings are re-checked, so one that covered the same
   program is marked fixed too. **Rescan** re-runs every scan to verify.
 - **Nothing is deleted outright.** Files and folders are moved to
-  `C:\ProgramData\NerdyNeighbor\RemoteAccessAudit\quarantine\<run>` and executables
+  `C:\Program Files\NerdyNeighbor\RemoteAccessAudit\quarantine\<run>` (admin-only; before v3.1.10 it was under `C:\ProgramData`) and executables
   renamed `.quarantined`; registry keys and task XML are exported to `...\backup\<run>`
   before any change. Locked files are scheduled for deletion at reboot.
 - Every action is logged to `C:\ProgramData\NerdyNeighbor\audit.log` and listed in
