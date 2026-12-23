@@ -32,7 +32,7 @@ try {
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-$RAA_Version = '3.1.0'
+$RAA_Version = '3.1.1'
 $RAA_Source  = 'https://api.github.com/repos/nerd-industries/Remote-Access-Audit/contents/RemoteAccessAudit.ps1'
 
 function Test-IsAdmin {
@@ -309,7 +309,12 @@ function ConvertFrom-AppAliasDump([string[]]$Lines) {
     if ($bytes.Count -lt 8) { return '' }
     # 4-byte version, then: package family, app id, target program, type
     $parts = [Text.Encoding]::Unicode.GetString([byte[]]$bytes.ToArray(), 4, $bytes.Count - 4) -split [string][char]0
-    if ($parts.Count -ge 3 -and $parts[2] -match '^[A-Za-z]:\\.+\.exe$') { return $parts[2] }
+    if ($parts.Count -ge 3 -and $parts[2] -match '^[A-Za-z]:\\.+\.exe$') {
+        # The alias sits in a user-writable folder, so its content is untrusted: refuse
+        # paths that could climb out of the folder they claim to be in (\..\ and look-alikes)
+        if ($parts[2] -match '/' -or $parts[2] -match '\\[. ]+\\') { return '' }
+        return $parts[2]
+    }
     return ''
 }
 
@@ -330,7 +335,7 @@ function Get-FileTrust {
         $t = Get-FileTrust $target
         foreach ($n in 'Exists', 'Signed', 'SignerName', 'IsMicrosoft', 'Company', 'Product', 'OriginalName') { $info.$n = $t.$n }
         # Only Windows itself can write to Program Files\WindowsApps, and it only installs signed packages
-        if ($t.Exists -and -not $t.Signed -and $target -like "$env:ProgramFiles\WindowsApps\*") { $info.Signed = $true; $info.SignerName = 'Microsoft Store package' }
+        if ($t.Exists -and -not $t.Signed -and $target.StartsWith("$env:ProgramFiles\WindowsApps\", [StringComparison]::OrdinalIgnoreCase)) { $info.Signed = $true; $info.SignerName = 'Installed Windows app package' }
         $script:TrustCache[$clean] = $info
         return $info
     }
