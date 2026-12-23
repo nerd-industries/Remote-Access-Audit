@@ -58,8 +58,9 @@ No option needed.
   confirm. It runs the recommended (first) fix of each, whole programs first, and
   skips anything an earlier fix already removed. INFO items (your own tools) are
   never touched; findings without an automatic fix are left for you to check, and
-  so are per-user uninstall entries and uninstallers in user-writable folders:
-  malware could plant those, so read the command and click them individually.
+  so are uninstall commands malware could have planted (per-user entries, script
+  hosts, anything outside Program Files) and stopping parts of Windows itself.
+  Read those cards and click them individually.
 - After every fix the other findings are re-checked, so one that covered the same
   program is marked fixed too. **Rescan** re-runs every scan to verify.
 - **Nothing is deleted outright.** Files and folders are moved to

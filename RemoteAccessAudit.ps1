@@ -32,7 +32,7 @@ try {
         [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 } catch {}
 
-$RAA_Version = '3.1.3'
+$RAA_Version = '3.1.4'
 $RAA_Source  = 'https://api.github.com/repos/nerd-industries/Remote-Access-Audit/contents/RemoteAccessAudit.ps1'
 
 function Test-IsAdmin {
@@ -736,14 +736,20 @@ function Remove-ScheduledTaskSafe([string]$TaskPath, [string]$File) {
 #  Fix action builders (each returns a New-FixAction)
 # ---------------------------------------------------------------------------
 function Act-KillProcess([int]$ProcessId, [string]$Name) {
-    New-FixAction -Label 'Stop process' -Description "Stops $Name (PID $ProcessId) and its child processes." -Data @{ Pid = $ProcessId; Name = $Name } -Script {
+    New-FixAction -Label 'Stop process' -Description "Stops $Name (PID $ProcessId) and its child processes." -Data @{ Pid = $ProcessId; Name = $Name; Path = "$($script:Procs[$ProcessId].Path)" } -Script {
         param($D)
-        # Windows reuses process ids: make sure this is still the same program
-        $now = Get-WmiObject Win32_Process -Filter "ProcessId=$($D.Pid)" -ErrorAction SilentlyContinue
-        if (-not $now -or ($D.Name -notlike 'PID *' -and $now.Name -ne $D.Name)) { return "Already stopped ($($D.Name))" }
-        $out = & taskkill.exe /PID $D.Pid /F /T 2>&1
-        if ($LASTEXITCODE -ne 0 -and (Get-Process -Id $D.Pid -ErrorAction SilentlyContinue)) { throw ($out | Out-String).Trim() }
-        "Stopped PID $($D.Pid)"
+        # Windows reuses process ids, and programs restart under a new one: match the
+        # program itself. Windows' own shared processes are matched by id only.
+        $own = -not $D.Path -or $D.Path -like "$env:windir\*"
+        $find = { @(Get-WmiObject Win32_Process -ErrorAction Stop | Where-Object {
+            if ($own) { $_.ProcessId -eq $D.Pid -and ($D.Name -like 'PID *' -or $_.Name -eq $D.Name) } else { $_.ExecutablePath -eq $D.Path } }) }
+        $hit = @(& $find)
+        if (-not $hit.Count) { return "Already stopped ($($D.Name))" }
+        foreach ($h in $hit) { & taskkill.exe /PID $h.ProcessId /F /T 2>&1 | Out-Null }
+        Start-Sleep -Seconds 1
+        $left = @(& $find)
+        if ($left.Count) { throw "$($D.Name) is still running or started again. Remove its program or service first." }
+        "Stopped $($D.Name) ($($hit.Count) process$(if ($hit.Count -ne 1) { 'es' }))"
     }
 }
 function Act-Quarantine([string]$Path, [string]$Label = 'Quarantine file') {
@@ -1289,7 +1295,8 @@ function Scan-RemoteToolFiles {
                 New-FixAction -Label 'Full removal' -Description "Stops + deletes service '$($svc.Name)', runs the ScreenConnect uninstaller silently, removes ScreenConnect LSA packages, quarantines $dir and ScreenConnect AppData folders, removes HKLM\SOFTWARE\ScreenConnect. Reboot afterwards." -Data @{ Service = $svc.Name; Dir = $dir } -Script {
                     param($D)
                     $r = New-Object System.Collections.ArrayList
-                    foreach ($e in (Get-UninstallEntries | Where-Object { $_.Key -like 'HKEY_LOCAL_MACHINE\*' -and $_.Name -match 'ScreenConnect|ConnectWise Control' })) {
+                    foreach ($e in (Get-UninstallEntries | Where-Object { $_.Name -match 'ScreenConnect|ConnectWise Control' })) {
+                        if (-not (Test-SafeUninstall $e.Key $e.MsiCode $(if ($e.Quiet) { $e.Quiet } else { $e.Uninstall }))) { [void]$r.Add("Skipped the uninstaller of $($e.Name): check its command on its own card"); continue }
                         try { [void]$r.Add((Invoke-Uninstaller @{ Name = $e.Name; Key = $e.Key; MsiCode = $e.MsiCode; Quiet = $e.Quiet; Uninstall = $e.Uninstall })) } catch { [void]$r.Add("Uninstaller: $($_.Exception.Message)") }
                     }
                     if (Get-Service -Name $D.Service -ErrorAction SilentlyContinue) { [void]$r.Add((Remove-ServiceSafe -Name $D.Service)) }
@@ -1692,15 +1699,34 @@ function Update-ResolvedFindings {
 # "Fix all" scopes: which severities each choice covers
 $FixScopes = [ordered]@{ High = @('HIGH'); Medium = @('HIGH', 'MEDIUM'); All = @('HIGH', 'MEDIUM', 'LOW') }
 
+function Test-SafeUninstall([string]$Key, [string]$MsiCode, [string]$Command) {
+    # May this uninstall run as administrator without someone reading it first?
+    # Only machine-wide entries that use Windows Installer, or a program (not a
+    # script host) in a folder normal users cannot write to. Anything else: no.
+    if ($Key -notlike 'HKEY_LOCAL_MACHINE\*') { return $false }
+    if ($MsiCode) { return ($MsiCode -match '^\{[0-9A-Fa-f-]+\}$') }
+    if ($Command -match '(?i)^\s*"?([a-z]:\\windows\\(system32|syswow64)\\)?msiexec(\.exe)?"?\s+/[ix]\s*\{[0-9A-F-]+\}[^&|<>^%]*$') { return $true }
+    if ($Command -match '[&|<>^%~/]\.\.|[&|<>^%~]|\\\.\.?\\|[\r\n]') { return $false }
+    if ($Command -notmatch '^\s*"([A-Za-z]:\\[^"]+?\.exe)"(\s.*)?$' -and $Command -notmatch '^\s*([A-Za-z]:\\[^"]+?\.exe)(\s.*)?$') { return $false }
+    $exe = $matches[1]; $rest = "$($matches[2])"
+    $okDirs = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ }
+    if (-not @($okDirs | Where-Object { $exe.StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) }).Count) { return $false }
+    if ($exe -match '(?i)\\(cmd|powershell|pwsh|rundll32|wscript|cscript|mshta|regsvr32)\.exe$') { return $false }
+    foreach ($m in [regex]::Matches($rest, '(?i)[a-z]:\\[^"]*|\\\\[^"\s]+')) {   # any path in the arguments must be protected too
+        if (-not @($okDirs | Where-Object { $m.Value.StartsWith("$_\", [StringComparison]::OrdinalIgnoreCase) }).Count) { return $false }
+    }
+    return $true
+}
+
 function Test-NeedsOwnClick($Finding) {
-    # Uninstall commands that any program of the user could have planted (per-user
-    # uninstall entry, or an uninstaller in a user-writable folder) would run as
-    # administrator. Never in bulk: the tech must read the command and click it.
-    if ($Finding.Key -notlike 'app|*') { return $false }
-    if ($Finding.Key -notlike 'app|HKEY_LOCAL_MACHINE\*') { return $true }
+    # Fixes that must never run in bulk - the tech reads the card and clicks it.
     $d = $Finding.Actions[0].Data
-    if ($d.MsiCode) { return $false }
-    return (Test-UserWritablePath (Get-ExeFromCommand $(if ($d.Quiet) { $d.Quiet } else { $d.Uninstall })))
+    if ($Finding.Key -like 'app|*') {
+        return -not (Test-SafeUninstall ($Finding.Key -split '\|', 2)[1] $d.MsiCode $(if ($d.Quiet) { $d.Quiet } else { $d.Uninstall }))
+    }
+    # Stopping part of Windows itself (e.g. the svchost behind Remote Desktop) can take other services down
+    if ($d.Pid -and $d.Path -and $d.Path -like "$env:windir\*") { return $true }
+    return $false
 }
 
 function Get-FixAllTargets([string]$Scope) {
@@ -2043,7 +2069,7 @@ function Update-FixAllPreview {
     $sev = $FixScopes["$($d.Scope)"]
     $manual = @($script:Findings | Where-Object { $sev -contains $_.Severity -and $_.Status -ne 'Fixed' -and (-not $_.Actions.Count -or (Test-NeedsOwnClick $_)) }).Count
     $d.tbNote.Text = 'Files are quarantined and registry changes are backed up first. Your own trusted tools (INFO) are never touched. If you are connected through one of these tools, it will disconnect you.' +
-        $(if ($manual) { " $manual item(s) are not included: they have no automatic fix, or their uninstall command must be checked and clicked on its own card." } else { '' })
+        $(if ($manual) { " $manual item(s) are not included: they have no automatic fix, or should be checked and clicked on their own card." } else { '' })
     $d.btnRun.Content = "Run $($todo.Count) fix$(if ($todo.Count -ne 1) { 'es' })"
     $d.btnRun.IsEnabled = [bool]$todo.Count
 }
